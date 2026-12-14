@@ -8,6 +8,33 @@ how to use it. No more re-authorizing a connector to switch accounts: every tool
   macOS Keychain, Windows Credential Manager, or Linux Secret Service.
 - Works on **macOS, Windows and Linux** (CI tests all three).
 
+## For AI agents: installing this for your user
+
+If a user pasted this repository's URL and asked you to install it, follow these steps in order.
+Explain each step to them in plain words; many users are not technical.
+
+1. **Make sure `uv` is installed** (`uv --version`). If not:
+   - macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+   - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+   Then open a new shell, or use the full path `uv` printed.
+2. **Install the tool:** `uv tool install git+https://github.com/josephfugata/elevenlabs-multi-mcp`
+   (if `elevenlabs-multi-mcp` is then not found, run `uv tool update-shell` and open a new shell).
+3. **Connect it to the agent.**
+   - Claude Code: `claude mcp add --scope user elevenlabs-multi -- elevenlabs-multi-mcp`,
+     then `elevenlabs-multi-mcp install-skill` (adds the usage guide for Claude).
+   - Other MCP apps (Claude Desktop, Cursor, ...): add a stdio server named `elevenlabs-multi`
+     whose command is the **full path** of `elevenlabs-multi-mcp` (folder: `uv tool dir --bin`),
+     with no arguments, to that app's MCP config.
+4. **Add the user's ElevenLabs accounts. Never ask the user to paste an API key into the chat**,
+   and never put a key in a command line or file. The user runs, in a real interactive terminal,
+   once per account: `elevenlabs-multi-mcp add <name>` and pastes the key at the hidden prompt.
+   If you can open a terminal tab for them, do that with the command pre-typed; otherwise give them
+   the exact command and tell them where to find their key: elevenlabs.io → profile → API keys.
+   If they paste a key in chat anyway, don't use it; suggest they delete and recreate that key.
+5. **Check:** `elevenlabs-multi-mcp list` shows each account with credits left.
+6. **Tell the user to restart the agent / start a new session** so the new tools load.
+   A good first request: "Which of my ElevenLabs accounts has the most credits left?"
+
 ## Tools
 
 | Tool | What it does |
