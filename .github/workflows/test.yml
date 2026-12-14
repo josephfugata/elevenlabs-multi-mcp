@@ -1,0 +1,34 @@
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install (as an end user would) and run tests
+        shell: bash
+        run: |
+          uv tool install .
+          uv tool update-shell || true
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
+      - name: Tests
+        shell: bash
+        run: |
+          uv sync --extra test
+          uv pip install keyring
+          uv run --no-sync pytest -v
+      - name: CLI smoke test
+        shell: bash
+        env:
+          ELEVENLABS_MULTI_CONFIG: ${{ runner.temp }}/cfg.json
+        run: |
+          elevenlabs-multi-mcp list
+          elevenlabs-multi-mcp help || true
