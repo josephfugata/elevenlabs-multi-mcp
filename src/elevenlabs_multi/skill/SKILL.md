@@ -46,7 +46,7 @@ Windows Credential Manager, Linux Secret Service); the config file only holds ac
 If the user pastes a key into chat, don't use or repeat it: tell them to add it with the command
 below and to consider rotating it.
 
-**Install** (needs [uv](https://docs.astral.sh/uv/) and git access to the repo):
+**Install** (needs [uv](https://docs.astral.sh/uv/); no GitHub account needed):
 
 macOS / Linux:
 ```bash

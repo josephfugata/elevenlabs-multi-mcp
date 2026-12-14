@@ -52,8 +52,8 @@ found, out of credits), tries the next one. ElevenLabs only charges for successf
 
 ## Install
 
-Needs [uv](https://docs.astral.sh/uv/) and [Claude Code](https://claude.com/claude-code). This repo
-is private, so git must be signed in to GitHub with access to it (e.g. `gh auth login`).
+Needs [uv](https://docs.astral.sh/uv/) and [Claude Code](https://claude.com/claude-code) (or another
+MCP app). No GitHub account needed.
 
 **macOS / Linux**
 ```bash
