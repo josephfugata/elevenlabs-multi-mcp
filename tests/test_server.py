@@ -155,14 +155,15 @@ def test_keyring_path_with_memory_backend(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="real Windows Credential Manager")
 def test_windows_credential_manager_round_trip(monkeypatch):
-    import keyring
+    from keyring.backends.Windows import WinVaultKeyring
 
     name = "ci-" + uuid.uuid4().hex[:8]
     monkeypatch.setattr(m.getpass, "getpass", lambda prompt="": "sk_win_test")
     try:
         assert m.store_key_interactively(name)
         assert m.get_key(name) == "sk_win_test"
-        assert "WinVault" in type(keyring.get_keyring()).__name__
+        # Read it straight from Windows Credential Manager, bypassing our code.
+        assert WinVaultKeyring().get_password(m.KEYCHAIN_SERVICE, name) == "sk_win_test"
     finally:
         m.delete_key(name)
     with pytest.raises(RuntimeError):
