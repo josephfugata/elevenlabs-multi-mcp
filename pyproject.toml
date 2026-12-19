@@ -1,17 +1,16 @@
 [project]
 name = "elevenlabs-multi-mcp"
-version = "0.1.0"
-description = "One MCP server for many ElevenLabs accounts; API keys stay in the OS secret store (macOS Keychain, Windows Credential Manager)"
+version = "0.2.0"
+description = "One small MCP server for many ElevenLabs accounts: the whole ElevenLabs API from its own published description, plain HTTPS, no SDK; API keys stay in the OS secret store"
 requires-python = ">=3.10"
+# Standard library only on macOS. keyring reaches Windows Credential Manager / Linux Secret Service.
 dependencies = [
-    "elevenlabs>=2.0",
-    "mcp>=1.2",
     "keyring>=24; sys_platform != 'darwin'",
     "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "mcp>=1.2"]  # mcp: the official client, to prove the server speaks MCP
 
 [project.scripts]
 elevenlabs-multi-mcp = "elevenlabs_multi.server:main"

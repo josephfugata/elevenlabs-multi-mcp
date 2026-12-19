@@ -6,6 +6,12 @@ how to use it. No more re-authorizing a connector to switch accounts: every tool
 
 - **Keys never sit in a file or in chat.** They're kept in the OS secret store:
   macOS Keychain, Windows Credential Manager, or Linux Secret Service.
+- **The whole ElevenLabs API, always current.** Besides shortcuts for everyday jobs, three tools
+  (`search_api`, `describe_api`, `call_api`) read ElevenLabs' own published API description
+  (`api.elevenlabs.io/openapi.json`, ~600 operations, re-checked daily). New ElevenLabs features
+  (music, dubbing, voice design, ...) work the day they appear, with no update to this package.
+- **Small.** Standard-library Python only (no ElevenLabs SDK, no MCP framework): about 15 MB of
+  memory per running server and under 200 KB installed. The server exits when its Claude session ends.
 - Works on **macOS, Windows and Linux** (CI tests all three).
 
 ## For AI agents: installing this for your user
@@ -46,6 +52,9 @@ Explain each step to them in plain words; many users are not technical.
 | `generate_sound_effect` | Prompt → sound effect file |
 | `speech_to_text` | Audio/video file → transcript (optional speaker labels) |
 | `set_default_account` | Default account for calls that don't name one, or `auto` |
+| `search_api` | Search ElevenLabs' API description for a capability ("music", "dubbing", ...); empty = overview |
+| `describe_api` | Exact parameters, body fields and response types of one operation |
+| `call_api` | Call any operation with account rotation; audio/binary answers are saved to a file. Deletes need `confirm_delete` |
 
 `auto` picks the account with the most credits left and, if a generation fails there (voice not
 found, out of credits), tries the next one. ElevenLabs only charges for successful generations.
@@ -84,6 +93,25 @@ client2 account"* or *"Which ElevenLabs account has the most credits?"*
 
 Other commands: `elevenlabs-multi-mcp default <name|auto>`, `elevenlabs-multi-mcp remove <name>`.
 
+The API tools work from a terminal too:
+```bash
+elevenlabs-multi-mcp search music
+elevenlabs-multi-mcp describe compose_detailed
+elevenlabs-multi-mcp call get_speech_history '{"page_size": 3}' --account main
+elevenlabs-multi-mcp refresh-spec        # re-download ElevenLabs' API description now
+```
+
+## How it stays small and current
+
+- The MCP protocol (JSON-RPC over stdin/stdout) is implemented in `rpc.py` with the standard
+  library; tests check it against the official MCP client.
+- Requests are plain HTTPS (`urllib`), streamed straight to disk for audio.
+- ElevenLabs' API description is downloaded (gzip, ~420 KB) at most once a day **in a short-lived
+  child process**, which writes a one-line-per-operation index to the cache folder
+  (`~/.cache/elevenlabs-multi`, or `%LOCALAPPDATA%\elevenlabs-multi` on Windows). The server only
+  reads that index line by line, so it never holds the 3 MB description in memory. If a refresh
+  fails, the last good copy is used and the answer says so.
+
 ## Configuration
 
 `~/.config/elevenlabs-multi/config.json` (macOS/Linux) or `%APPDATA%\elevenlabs-multi\config.json`
@@ -105,4 +133,5 @@ elevenlabs-multi-mcp install-skill
 ```bash
 uv sync --extra test && uv pip install keyring && uv run --no-sync pytest
 ```
-Tests are offline: no ElevenLabs key needed.
+Tests are offline: a local fake API stands in for ElevenLabs, so no key or credits are needed.
+`LEDGER.md` records each change and how it was verified; `LEARNINGS.md` records lessons learned.
