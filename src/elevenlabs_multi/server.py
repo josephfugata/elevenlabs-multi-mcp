@@ -1,4 +1,8 @@
-"""One MCP server for many ElevenLabs accounts (macOS, Windows, Linux).
+"""One MCP server for many ElevenLabs accounts (macOS, Windows, Linux). Standard library only.
+
+It talks to the ElevenLabs REST API with plain HTTPS requests and learns what the API can do
+from ElevenLabs' own published API description (see spec.py), so new ElevenLabs features are
+usable without updating this package.
 
 Account names live in a small JSON config (names only, never keys):
   macOS / Linux: ~/.config/elevenlabs-multi/config.json
@@ -15,23 +19,35 @@ Run with no arguments to serve MCP over stdio. Other commands:
   elevenlabs-multi-mcp list              show accounts and their remaining credits
   elevenlabs-multi-mcp default <name|auto>
   elevenlabs-multi-mcp install-skill     copy the Claude Code skill into ~/.claude/skills
+  elevenlabs-multi-mcp search <words>    search ElevenLabs' API description
+  elevenlabs-multi-mcp describe <operation>
+  elevenlabs-multi-mcp call <operation> ['<json params>'] [--account NAME] [--confirm-delete]
+  elevenlabs-multi-mcp refresh-spec      download ElevenLabs' API description now
 """
 
 from __future__ import annotations
 
 import getpass
 import json
+import mimetypes
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+__version__ = "0.2.0"
 KEYCHAIN_SERVICE = "elevenlabs-multi"
 IS_MAC = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
+API_BASE = os.environ.get("ELEVENLABS_API_BASE", "https://api.elevenlabs.io").rstrip("/")
+USER_AGENT = f"elevenlabs-multi-mcp/{__version__}"
 
 
 def default_config_path() -> Path:
@@ -72,10 +88,15 @@ def _keyring():
     return keyring
 
 
+_keys: dict = {}
+
+
 def get_key(name: str) -> str:
     env = os.environ.get(env_key_name(name))
     if env:
         return env
+    if name in _keys:
+        return _keys[name]
     key = None
     if IS_MAC:
         # The `security` CLI made these items, so reading them back with it never
@@ -95,11 +116,13 @@ def get_key(name: str) -> str:
             f"No API key found for account '{name}'. Add it in a terminal with: "
             f"elevenlabs-multi-mcp add {name}"
         )
+    _keys[name] = key
     return key
 
 
 def store_key_interactively(name: str) -> bool:
     """Ask for the key with hidden input and save it. The key never appears in argv."""
+    _keys.pop(name, None)
     if IS_MAC:
         # `-w` as the last option makes `security` prompt for the secret itself.
         r = subprocess.run([
@@ -115,6 +138,7 @@ def store_key_interactively(name: str) -> bool:
 
 
 def delete_key(name: str) -> None:
+    _keys.pop(name, None)
     if IS_MAC:
         subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
                        capture_output=True)
@@ -125,18 +149,119 @@ def delete_key(name: str) -> None:
         pass
 
 
-# ---------------------------------------------------------------- clients / credits
+# ---------------------------------------------------------------- HTTP
 
-_clients: dict = {}
+class ApiError(Exception):
+    """An HTTP error answer from ElevenLabs. `body` is the parsed JSON (or text) it sent."""
+
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self.body = body
+        super().__init__(f"HTTP {status_code}: {body}")
+
+
+class NetworkError(Exception):
+    """Could not reach ElevenLabs at all (same for every account, so no fallback)."""
+
+
+EXT_BY_TYPE = {
+    "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
+    "audio/ogg": "ogg", "audio/opus": "opus", "audio/flac": "flac", "audio/basic": "ulaw",
+    "audio/pcm": "pcm", "audio/L16": "pcm", "audio/aac": "aac", "audio/mp4": "m4a",
+    "video/mp4": "mp4", "application/zip": "zip", "image/png": "png", "image/jpeg": "jpg",
+    "application/pdf": "pdf", "text/srt": "srt", "text/vtt": "vtt",
+}
+
+
+def _multipart(fields: list[tuple[str, object]]):
+    """Encode form fields; Path values are streamed from disk, not read into memory."""
+    boundary = "elevenlabs-multi-" + uuid.uuid4().hex
+    chunks: list = []
+    for name, value in fields:
+        name_q = str(name).replace('"', "%22")
+        if isinstance(value, Path):
+            ctype = mimetypes.guess_type(value.name)[0] or "application/octet-stream"
+            fname = value.name.replace('"', "%22")
+            chunks.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{name_q}"; '
+                           f'filename="{fname}"\r\nContent-Type: {ctype}\r\n\r\n').encode())
+            chunks.append(value)
+            chunks.append(b"\r\n")
+        else:
+            chunks.append((f'--{boundary}\r\nContent-Disposition: form-data; name="{name_q}"\r\n\r\n'
+                           f"{value}\r\n").encode())
+    chunks.append(f"--{boundary}--\r\n".encode())
+    length = sum(c.stat().st_size if isinstance(c, Path) else len(c) for c in chunks)
+
+    def body():
+        for c in chunks:
+            if isinstance(c, Path):
+                with c.open("rb") as f:
+                    while block := f.read(1 << 16):
+                        yield block
+            else:
+                yield c
+
+    return body(), f"multipart/form-data; boundary={boundary}", length
+
+
+def _error_detail(raw: bytes):
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return raw.decode("utf-8", "replace")[:2000]
+    return body
+
+
+def http(account: str, method: str, path: str, *, query: dict | None = None, json_body=None,
+         form: list | None = None, save_as=None, timeout: int = 600) -> dict:
+    """One request to ElevenLabs as `account`.
+
+    Returns {"json": ...} for JSON/text answers, or {"file": path, "bytes": n, "content_type": t}
+    for binary answers (streamed to disk via save_as(content_type) -> Path).
+    """
+    q = {k: (str(v).lower() if isinstance(v, bool) else v) for k, v in (query or {}).items() if v is not None}
+    url = API_BASE + path + ("?" + urllib.parse.urlencode(q, doseq=True) if q else "")
+    headers = {"xi-api-key": get_key(account), "User-Agent": USER_AGENT, "Accept": "*/*"}
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode()
+        headers["Content-Type"] = "application/json"
+    elif form is not None:
+        data, headers["Content-Type"], length = _multipart(form)
+        headers["Content-Length"] = str(length)
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        raise ApiError(e.code, _error_detail(e.read())) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise NetworkError(f"Could not reach ElevenLabs: {getattr(e, 'reason', e)}") from None
+    with resp:
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+        info = {k.lower(): v for k, v in resp.headers.items()
+                if k.lower() in ("request-id", "history-item-id", "character-cost", "x-character-count")}
+        if not ctype or "json" in ctype or ctype.startswith("text/") and ctype not in EXT_BY_TYPE:
+            raw = resp.read()
+            try:
+                body = json.loads(raw) if raw else None
+            except ValueError:
+                body = raw.decode("utf-8", "replace")
+            return {"json": body, **({"headers": info} if info else {})}
+        dest = Path(save_as(ctype) if save_as else output_path("download", None, EXT_BY_TYPE.get(ctype, "bin")))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        size = 0
+        with tmp.open("wb") as f:
+            while block := resp.read(1 << 16):
+                f.write(block)
+                size += len(block)
+        os.replace(tmp, dest)
+        return {"file": str(dest), "bytes": size, "content_type": ctype, **({"headers": info} if info else {})}
+
+
+# ---------------------------------------------------------------- accounts / credits
+
 _subs: dict = {}  # name -> (fetched_at, info dict)
-
-
-def client(name: str):
-    from elevenlabs.client import ElevenLabs
-
-    if name not in _clients:
-        _clients[name] = ElevenLabs(api_key=get_key(name))
-    return _clients[name]
 
 
 def display_tz():
@@ -168,17 +293,17 @@ def account_info(name: str, refresh: bool = False) -> dict:
     if cached and not refresh and time.time() - cached[0] < CACHE_SECONDS:
         return cached[1]
     try:
-        s = client(name).user.subscription.get()
-        used, limit = s.character_count or 0, s.character_limit or 0
+        s = http(name, "GET", "/v1/user/subscription", timeout=30)["json"] or {}
+        used, limit = s.get("character_count") or 0, s.get("character_limit") or 0
         info = {
             "account": name,
             "ok": True,
-            "tier": s.tier,
-            "status": s.status,
+            "tier": s.get("tier"),
+            "status": s.get("status"),
             "credits_used": used,
             "credits_limit": limit,
             "credits_remaining": max(limit - used, 0),
-            "resets": fmt_time(s.next_character_count_reset_unix),
+            "resets": fmt_time(s.get("next_character_count_reset_unix")),
         }
     except Exception as e:  # bad key, network, missing keychain item...
         info = {"account": name, "ok": False, "error": short_error(e), "credits_remaining": -1}
@@ -193,6 +318,11 @@ def short_error(e: Exception) -> str:
         detail = body.get("detail", body) if isinstance(body, dict) else body
         if isinstance(detail, dict):
             detail = detail.get("message") or detail.get("status") or detail
+        if isinstance(detail, list):  # FastAPI validation errors
+            detail = "; ".join(
+                f"{'.'.join(str(x) for x in d.get('loc', [])[1:])}: {d.get('msg')}" if isinstance(d, dict) else str(d)
+                for d in detail[:8]
+            )
         return f"HTTP {status}: {detail}"
     return str(e)
 
@@ -223,9 +353,10 @@ def candidates(account: str | None, needed: int = 0) -> list[str]:
 def run_with_fallback(account: str | None, needed: int, fn):
     """Call fn(name) on each candidate account until one works.
 
-    A named account is tried once. In auto mode, a failure such as voice-not-found
-    or quota-exceeded moves on to the next account; ElevenLabs only charges for
-    successful generations.
+    A named account is tried once. In auto mode, a failure such as voice-not-found,
+    quota-exceeded or a bad key moves on to the next account; ElevenLabs only charges
+    for successful generations. A malformed request (400/422), a server error (5xx) or
+    no network would fail the same way everywhere, so those stop at once.
     """
     errors = []
     for name in candidates(account, needed):
@@ -236,8 +367,8 @@ def run_with_fallback(account: str | None, needed: int, fn):
         except Exception as e:
             errors.append(f"{name}: {short_error(e)}")
             status = getattr(e, "status_code", None)
-            if status is not None and status >= 500:
-                break  # server trouble: don't burn through every account
+            if isinstance(e, NetworkError) or (status is not None and (status >= 500 or status in (400, 422))):
+                break
     raise RuntimeError("All tried accounts failed -> " + " | ".join(errors))
 
 
@@ -246,195 +377,15 @@ def output_path(prefix: str, filename: str | None, ext: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     if filename:
         p = Path(filename).expanduser()
-        return p if p.is_absolute() else out_dir / p
-    return out_dir / f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{ext}"
-
-
-def ext_for(output_format: str) -> str:
-    return output_format.split("_")[0]
-
-
-# ---------------------------------------------------------------- MCP tools
-
-def build_server():
-    import functools
-    import logging
-
-    try:  # mcp 2.x
-        from mcp.server.mcpserver import MCPServer as FastMCP
-        from mcp.server.mcpserver.exceptions import ToolError
-    except ImportError:  # mcp 1.x
-        from mcp.server.fastmcp import FastMCP
-        from mcp.server.fastmcp.exceptions import ToolError
-
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-
-    mcp = FastMCP(
-        "elevenlabs-multi",
-        instructions=(
-            "ElevenLabs across several of the user's accounts. Every tool takes `account`: "
-            "a name from list_accounts, or 'auto' to use the account with the most credits left "
-            "(falling back to the next one if a generation fails there). Generations spend credits: "
-            "never repeat a call just to retry. Cloned/custom voices exist only on the account that "
-            "made them, so use list_voices on that account to get voice IDs. Audio files are saved "
-            "to disk and the path is returned."
-        ),
-    )
-
-    def tool():
-        """Register a tool whose errors reach Claude as readable messages."""
-        def deco(fn):
-            @functools.wraps(fn)
-            def inner(*args, **kwargs):
-                try:
-                    return fn(*args, **kwargs)
-                except ToolError:
-                    raise
-                except Exception as e:
-                    raise ToolError(short_error(e)) from e
-            return mcp.tool()(inner)
-        return deco
-
-    @tool()
-    def list_accounts(refresh: bool = False) -> list[dict]:
-        """List the configured ElevenLabs accounts with tier, credits used/left and next reset time.
-        Set refresh=True to bypass the 60-second cache."""
-        cfg = load_config()
-        rows = [account_info(n, refresh) for n in cfg["accounts"]]
-        for r in rows:
-            r["is_default"] = r["account"] == cfg.get("default")
-        return rows or [{"note": "No accounts yet. Run in a terminal: elevenlabs-multi-mcp add <name>"}]
-
-    @tool()
-    def list_voices(account: str, search: str | None = None, limit: int = 30) -> list[dict]:
-        """List voices available on one account (premade, cloned, generated, library voices added to it).
-        `search` filters by name/description. Use a specific account name, not 'auto'."""
-        name = candidates(account)[0]
-        resp = client(name).voices.search(search=search, page_size=min(max(limit, 1), 100))
-        return [
-            {
-                "voice_id": v.voice_id,
-                "name": v.name,
-                "category": v.category,
-                "labels": v.labels,
-                "description": (v.description or "")[:160] or None,
-            }
-            for v in resp.voices
-        ]
-
-    @tool()
-    def list_models(account: str | None = None) -> list[dict]:
-        """List text-to-speech models (id, name, languages) available to an account."""
-        name = candidates(account)[0]
-        return [
-            {
-                "model_id": m.model_id,
-                "name": m.name,
-                "can_do_tts": m.can_do_text_to_speech,
-                "languages": [l.language_id for l in (m.languages or [])][:40],
-            }
-            for m in client(name).models.list()
-        ]
-
-    @tool()
-    def text_to_speech(
-        text: str,
-        voice_id: str,
-        account: str | None = None,
-        model_id: str = "eleven_multilingual_v2",
-        output_format: str = "mp3_44100_128",
-        language_code: str | None = None,
-        filename: str | None = None,
-    ) -> dict:
-        """Generate speech and save it to an audio file. Costs about 1 credit per character
-        (less on some models). `voice_id` must come from list_voices or the user.
-        `filename` is optional (relative names go in the output folder)."""
-        def go(name):
-            kwargs = dict(text=text, model_id=model_id, output_format=output_format)
-            if language_code:
-                kwargs["language_code"] = language_code
-            return b"".join(client(name).text_to_speech.convert(voice_id, **kwargs))
-
-        name, audio = run_with_fallback(account, len(text), go)
-        path = output_path("tts", filename, ext_for(output_format))
-        path.write_bytes(audio)
-        return {"account_used": name, "file": str(path), "bytes": len(audio), "characters": len(text)}
-
-    @tool()
-    def generate_sound_effect(
-        prompt: str,
-        account: str | None = None,
-        duration_seconds: float | None = None,
-        prompt_influence: float | None = None,
-        output_format: str = "mp3_44100_128",
-        filename: str | None = None,
-    ) -> dict:
-        """Generate a sound effect from a text description and save it. duration_seconds 0.5-30
-        (omit to let the model decide)."""
-        def go(name):
-            kwargs = dict(text=prompt, output_format=output_format)
-            if duration_seconds is not None:
-                kwargs["duration_seconds"] = duration_seconds
-            if prompt_influence is not None:
-                kwargs["prompt_influence"] = prompt_influence
-            return b"".join(client(name).text_to_sound_effects.convert(**kwargs))
-
-        name, audio = run_with_fallback(account, 0, go)
-        path = output_path("sfx", filename, ext_for(output_format))
-        path.write_bytes(audio)
-        return {"account_used": name, "file": str(path), "bytes": len(audio)}
-
-    @tool()
-    def speech_to_text(
-        file_path: str,
-        account: str | None = None,
-        model_id: str = "scribe_v2",
-        language_code: str | None = None,
-        diarize: bool = False,
-        save_transcript: bool = False,
-    ) -> dict:
-        """Transcribe a local audio/video file. diarize=True labels speakers.
-        save_transcript=True also writes a .txt next to the output folder."""
-        src = Path(file_path).expanduser()
-        if not src.is_file():
-            raise RuntimeError(f"File not found: {src}")
-
-        def go(name):
-            kwargs = dict(model_id=model_id, diarize=diarize)
-            if language_code:
-                kwargs["language_code"] = language_code
-            with src.open("rb") as f:
-                return client(name).speech_to_text.convert(file=f, **kwargs)
-
-        name, r = run_with_fallback(account, 0, go)
-        out = {"account_used": name, "language": getattr(r, "language_code", None), "text": getattr(r, "text", None)}
-        if diarize and getattr(r, "words", None):
-            segs, cur = [], None
-            for w in r.words:
-                spk = getattr(w, "speaker_id", None)
-                if cur is None or cur["speaker"] != spk:
-                    cur = {"speaker": spk, "text": ""}
-                    segs.append(cur)
-                cur["text"] += w.text
-            out["segments"] = [{"speaker": s["speaker"], "text": s["text"].strip()} for s in segs]
-        if save_transcript and out["text"]:
-            p = output_path("transcript_" + src.stem, None, "txt")
-            p.write_text(out["text"])
-            out["file"] = str(p)
-        return out
-
-    @tool()
-    def set_default_account(account: str) -> dict:
-        """Make one account the default for calls that don't name one, or 'auto' to pick
-        the account with the most credits left each time."""
-        cfg = load_config()
-        if account != "auto" and account not in cfg["accounts"]:
-            raise RuntimeError(f"Unknown account '{account}'. Known: {', '.join(cfg['accounts'])}")
-        cfg["default"] = account
-        save_config(cfg)
-        return {"default": account}
-
-    return mcp
+        p = p if p.is_absolute() else out_dir / p
+        return p if p.suffix else p.with_suffix("." + ext)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    p = out_dir / f"{prefix}_{stamp}.{ext}"
+    n = 2
+    while p.exists():
+        p = out_dir / f"{prefix}_{stamp}_{n}.{ext}"
+        n += 1
+    return p
 
 
 # ---------------------------------------------------------------- CLI
@@ -490,28 +441,61 @@ def cli_install_skill() -> None:
     print(f"Skill installed: {dest}")
 
 
+def _print_json(obj) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
 def main() -> None:
     args = sys.argv[1:]
-    if not args or args[0] == "serve":
-        build_server().run()
-    elif args[0] == "add" and len(args) == 2:
-        cli_add(args[1])
-    elif args[0] == "remove" and len(args) == 2:
-        cli_remove(args[1])
-    elif args[0] == "install-skill":
-        cli_install_skill()
-    elif args[0] == "list":
-        cli_list()
-    elif args[0] == "default" and len(args) == 2:
-        cfg = load_config()
-        if args[1] != "auto" and args[1] not in cfg["accounts"]:
-            sys.exit(f"Unknown account '{args[1]}'.")
-        cfg["default"] = args[1]
-        save_config(cfg)
-        print(f"Default account: {args[1]}")
-    else:
-        print(__doc__)
-        sys.exit(1)
+    try:
+        if not args or args[0] == "serve":
+            from .rpc import serve
+
+            serve()
+        elif args[0] == "add" and len(args) == 2:
+            cli_add(args[1])
+        elif args[0] == "remove" and len(args) == 2:
+            cli_remove(args[1])
+        elif args[0] == "install-skill":
+            cli_install_skill()
+        elif args[0] == "list":
+            cli_list()
+        elif args[0] == "default" and len(args) == 2:
+            cfg = load_config()
+            if args[1] != "auto" and args[1] not in cfg["accounts"]:
+                sys.exit(f"Unknown account '{args[1]}'.")
+            cfg["default"] = args[1]
+            save_config(cfg)
+            print(f"Default account: {args[1]}")
+        elif args[0] == "refresh-spec":
+            from . import spec
+
+            meta = spec.refresh_now()
+            print(f"{meta['operations']} operations, fetched {fmt_time(meta['fetched_at'])}, "
+                  f"last changed {fmt_time(meta['changed_at'])}")
+        elif args[0] in ("search", "describe", "call") and len(args) >= 2:
+            from . import tools
+
+            if args[0] == "search":
+                _print_json(tools.search_api(" ".join(args[1:])))
+            elif args[0] == "describe":
+                _print_json(tools.describe_api(args[1]))
+            else:
+                rest, account, confirm = args[2:], None, False
+                if "--account" in rest:
+                    i = rest.index("--account")
+                    account = rest[i + 1]
+                    rest = rest[:i] + rest[i + 2:]
+                if "--confirm-delete" in rest:
+                    rest.remove("--confirm-delete")
+                    confirm = True
+                params = json.loads(rest[0]) if rest else {}
+                _print_json(tools.call_api(args[1], params, account=account, confirm_delete=confirm))
+        else:
+            print(__doc__)
+            sys.exit(1)
+    except (RuntimeError, ApiError, NetworkError) as e:
+        sys.exit(f"Error: {short_error(e)}")
 
 
 if __name__ == "__main__":

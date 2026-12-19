@@ -1,6 +1,6 @@
 ---
 name: elevenlabs-multi
-description: Use ElevenLabs across several accounts without switching — text to speech, sound effects, transcription, voices, and credits left per account — through the elevenlabs-multi MCP server. Use whenever the user asks for a voiceover, narration, TTS, a sound effect, a transcript of audio/video, ElevenLabs voices, or how many ElevenLabs credits an account has; or wants to set up, add, remove or troubleshoot ElevenLabs accounts/API keys on macOS or Windows.
+description: Use ElevenLabs across several accounts without switching — text to speech, sound effects, transcription, voices, credits left per account, and any other ElevenLabs API feature (music, dubbing, voice changer, voice design/cloning, audio isolation, history) — through the elevenlabs-multi MCP server. Use whenever the user asks for a voiceover, narration, TTS, a sound effect, music, a transcript of audio/video, ElevenLabs voices, or how many ElevenLabs credits an account has; or wants to set up, add, remove or troubleshoot ElevenLabs accounts/API keys on macOS or Windows.
 ---
 
 # ElevenLabs across many accounts
@@ -30,6 +30,22 @@ Say which account was used — every result has `account_used`.
 3. Call `text_to_speech`, `generate_sound_effect` or `speech_to_text`. Audio is saved to the
    output folder (default `~/Downloads/ElevenLabs`); give the user the returned `file` path.
    Pass `filename` when the user wants a specific name.
+
+## Anything else ElevenLabs can do
+
+The server reads ElevenLabs' own published API description (refreshed daily), so every ElevenLabs
+feature is reachable, including ones newer than this guide. Never guess endpoints or fields from memory:
+
+1. `search_api(query)`: find the operation ("music", "voice changer", "dubbing", "isolate voice").
+   An empty query lists every area of the API.
+2. `describe_api(operation)`: read its exact parameters, body fields, allowed values and what it returns.
+3. `call_api(operation, params, account)`: path/query parameters and body fields all go in `params`
+   by name; file fields take local file paths. Audio and other binary answers are saved to a file.
+   Deleting anything needs `confirm_delete=true`, and only after the user said yes.
+
+If `call_api` returns `HTTP 422`, the message names the field that's wrong: fix it from
+`describe_api` and call again (a 422 spends nothing). If a result carries `warning`, the API
+description couldn't be refreshed and an older copy was used.
 
 Rules:
 - Generations spend credits. **Never repeat a generation call to retry**; if it failed, read the
