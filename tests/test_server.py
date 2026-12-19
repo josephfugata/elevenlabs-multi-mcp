@@ -374,7 +374,8 @@ def test_multipart_streams_files(tmp_path):
     body, ctype, length = m._multipart([("model_id", "scribe_v2"), ("file", f)])
     data = b"".join(body)
     assert len(data) == length and ctype.startswith("multipart/form-data; boundary=")
-    assert b'name="file"; filename="a.wav"' in data and b"Content-Type: audio/x-wav" in data
+    assert b'name="file"; filename="a.wav"' in data
+    assert b"Content-Type: audio/x-wav" in data or b"Content-Type: audio/wav" in data  # name differs per OS
 
 
 # ---------------------------------------------------------------- tools against the fake API

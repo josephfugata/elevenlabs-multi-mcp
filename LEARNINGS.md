@@ -21,3 +21,7 @@ Lessons from building and running this project. Add one when something surprised
 - **After `uv tool install --force`, sessions that are already running still use the old process.**
   If that process imports a package lazily and the package was removed, its next call fails.
   Reconnect the server (`/mcp`) or start a new session after upgrading.
+- **On Windows, a child process started while another thread reads the server's stdin pipe hangs**
+  (it inherits that handle). Start every child process with `stdin=subprocess.DEVNULL`.
+  Found by CI on Sun Dec 20 2026: the daily refresh timed out only when run inside the server.
+- **The file type for `.wav` depends on the OS:** `audio/x-wav` on macOS, `audio/wav` on Windows.

@@ -2,6 +2,17 @@
 
 What changed, why, and how it was checked. Newest first. Times are Manila time (Asia/Manila).
 
+## 0.2.0 fix, Sun Dec 20 2026, ~3:15 AM: Windows CI
+
+**Why:** CI on Windows failed 2 tests. The daily refresh timed out (180 s) when started from
+inside the running server. Separately, a test expected `audio/x-wav`, but Windows reports `audio/wav`.
+
+**What changed:** child processes (`refresh-spec`, macOS `security`) start with
+`stdin=DEVNULL`, so they don't inherit the server's busy stdin pipe. The refresh timeout went from
+180 s to 120 s, and the test accepts both names for `.wav`.
+
+**Verified:** 27 tests pass on macOS. Windows/Linux to be confirmed by this push's CI run.
+
 ## 0.2.0, Sun Dec 20 2026, ~3:00 AM: small, spec-driven server
 
 **Why:** every Claude Code session starts its own copy of the server and keeps it until the session

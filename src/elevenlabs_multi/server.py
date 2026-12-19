@@ -103,7 +103,7 @@ def get_key(name: str) -> str:
         # triggers a Keychain "allow access" dialog.
         r = subprocess.run(
             ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
-            capture_output=True, text=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,  # never touch the MCP stdin pipe
         )
         key = r.stdout.strip() if r.returncode == 0 else None
     else:

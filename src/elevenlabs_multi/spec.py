@@ -221,7 +221,9 @@ def ensure_fresh(force: bool = False) -> dict:
         return meta
     cmd = [sys.executable, "-m", "elevenlabs_multi", "refresh-spec"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        # stdin=DEVNULL matters on Windows: the server's main thread is blocked reading its own
+        # stdin pipe, and a child inheriting that handle hangs in CreateProcess until it's freed.
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         err = None if r.returncode == 0 else (r.stderr.strip().splitlines() or ["refresh failed"])[-1]
     except Exception as e:  # timeout, missing interpreter...
         err = str(e)
